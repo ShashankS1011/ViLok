@@ -10,10 +10,61 @@
 //! that equivalence after insertion, deletion, renames, argument-kind
 //! changes, dependency changes, and invalid intermediate edits.
 //!
+//! Spans reuse [`SourceSpan`] from `src/source_span_prototype.rs` (#274):
+//! half-open UTF-8 byte ranges in the original source. A unit carries the
+//! span of its whole definition and diagnostics carry that unit span;
+//! cached diagnostics store the span relative to the unit start so they can
+//! be rebased when text is inserted or deleted above the unit. Spans are
+//! excluded from fingerprints for exactly that reason.
+//!
+//! # Toy model limits, and what real integration still needs
+//!
+//! This is a cache-invalidation model, not the real diagnostic path:
+//!
+//! * Units are hand-built [`Unit`] values. Nothing parses ViLok source into
+//!   units, and `body` is an opaque string used only for fingerprinting.
+//!   Real integration needs a lowering from the parser's checked program
+//!   (`vilok::engine::Program`, which is a different type from
+//!   `vilok::checker::Program`) into per-task units with statement-level
+//!   spans from the #274 source map, plus dependency edges from real call
+//!   sites instead of the hand-listed [`Call`]s here.
+//! * [`INVALID_MARKER`] fakes a parse failure. The real checker has no
+//!   "invalid unit" input: a source that does not parse never reaches it,
+//!   so editor integration must decide how to present the parse error for
+//!   the broken unit alongside cached diagnostics for the rest.
+//! * [`full_check`] is this prototype's own reference implementation, so
+//!   incremental-versus-full equivalence only proves the cache is
+//!   self-consistent. To anchor it to real checking, [`checker_program`]
+//!   lowers a snapshot into `vilok::checker::Program` and [`real_check`]
+//!   runs `vilok::checker::check` on it; the tests assert the toy codes
+//!   `unknown-task`, `arg-kind-mismatch`, and `duplicate-task` line up
+//!   with the real `UndefinedTask`, `ArgumentKind`, and `DuplicateTask`
+//!   diagnostics. That lowering is still an adapter over the toy units,
+//!   not parsed source.
+//! * The real checker's diagnostics carry a code and message but no span,
+//!   so span rebasing cannot be validated against it yet. Diagnostics here
+//!   point at the whole unit, not the failing statement or call.
+//! * `strict_arg_kinds` off and `warn_unused` are toy settings with no
+//!   counterpart in `vilok::checker::CheckOptions`; `unused-task` and
+//!   `dependency-invalid` have no real-checker equivalent.
+//!
 //! Bounds: unit count, name/body/call sizes, retained snapshots, and cached
 //! entries are all capped, and stale revisions are rejected instead of
 //! serving diagnostics computed for an older snapshot. No parser grammar,
 //! interpreter semantics, dependencies, or host permissions are touched.
+
+// Only `SourceSpan` is reused here; the rest of the #274 prototype is
+// compiled but unused in this harness, as in other prototype includes.
+#[allow(dead_code)]
+#[path = "source_span_prototype.rs"]
+pub mod source_span_prototype;
+
+pub use source_span_prototype::SourceSpan;
+
+use vilok::checker::{
+    Argument, CheckOptions, CheckReport, Expression, Parameter, Program as CheckerProgram,
+    Statement, Task, ValueKind,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,8 +76,10 @@ pub const MAX_RETAINED_SNAPSHOTS: usize = 4;
 pub const MAX_CACHE_ENTRIES: usize = 256;
 
 /// Marker an editor snapshot can carry for a syntactically invalid
-/// intermediate edit. The prototype treats it as a parse diagnostic rather
-/// than guessing at grammar.
+/// intermediate edit. This fakes a parse failure: the prototype treats it
+/// as a parse diagnostic rather than guessing at grammar. The real checker
+/// never sees unparseable source, so this state has no real equivalent;
+/// see the module docs.
 pub const INVALID_MARKER: &str = "\u{1}invalid";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,17 +95,17 @@ pub struct Call {
     pub arg_kinds: Vec<ArgKind>,
 }
 
-/// One function/task in a program snapshot. `span_start` is the byte offset
-/// of the unit in the edited source; it is deliberately excluded from the
-/// fingerprint so pure insertions above a unit reuse its diagnostics with
-/// rebased spans.
+/// One function/task in a program snapshot. `span` is the #274
+/// [`SourceSpan`] of the whole unit definition in the edited source; it is
+/// deliberately excluded from the fingerprint so pure insertions above a
+/// unit reuse its diagnostics with rebased spans.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit {
     pub name: String,
     pub params: Vec<ArgKind>,
     pub body: String,
     pub calls: Vec<Call>,
-    pub span_start: usize,
+    pub span: SourceSpan,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,13 +137,35 @@ pub enum Severity {
     Warning,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub unit: String,
     pub severity: Severity,
     pub code: &'static str,
     pub message: String,
-    pub span_start: usize,
+    /// Span of the unit the diagnostic belongs to. The real checker does
+    /// not attach spans to its diagnostics yet, so this is unit-level only.
+    pub span: SourceSpan,
+}
+
+// `SourceSpan` does not implement `Ord`, so ordering is manual: unit,
+// severity, code, message, then span start and end, as before.
+impl PartialOrd for Diagnostic {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Diagnostic {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.unit
+            .cmp(&other.unit)
+            .then(self.severity.cmp(&other.severity))
+            .then(self.code.cmp(other.code))
+            .then(self.message.cmp(&other.message))
+            .then(self.span.start.cmp(&other.span.start))
+            .then(self.span.end.cmp(&other.span.end))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +180,8 @@ pub enum Error {
     BodyTooLong,
     TooManyCalls,
     EmptyName,
+    /// A unit span with `start > end` is not a valid #274 `SourceSpan`.
+    InvalidSpan,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -155,6 +232,9 @@ fn validate(snapshot: &Snapshot) -> Result<(), Error> {
         if unit.calls.len() > MAX_CALLS_PER_UNIT {
             return Err(Error::TooManyCalls);
         }
+        if unit.span.start > unit.span.end {
+            return Err(Error::InvalidSpan);
+        }
     }
     Ok(())
 }
@@ -175,7 +255,7 @@ fn check_unit(
             severity,
             code,
             message,
-            span_start: unit.span_start,
+            span: unit.span,
         });
     };
     if invalid_units.contains(unit.name.as_str()) {
@@ -243,7 +323,7 @@ fn duplicate_diagnostics(snapshot: &Snapshot) -> Vec<Diagnostic> {
                 severity: Severity::Error,
                 code: "duplicate-task",
                 message: format!("task {} is defined more than once", unit.name),
-                span_start: unit.span_start,
+                span: unit.span,
             });
         }
     }
@@ -268,13 +348,15 @@ fn unused_diagnostics(snapshot: &Snapshot, settings: Settings) -> Vec<Diagnostic
             severity: Severity::Warning,
             code: "unused-task",
             message: format!("task {} is never called", unit.name),
-            span_start: unit.span_start,
+            span: unit.span,
         })
         .collect()
 }
 
 /// Reference implementation: check every unit from scratch. Incremental
-/// results must equal this for the same snapshot and settings.
+/// results must equal this for the same snapshot and settings. This is the
+/// prototype's own checker, so the equivalence is self-consistency only;
+/// [`real_check`] anchors the same snapshots to `vilok::checker::check`.
 pub fn full_check(snapshot: &Snapshot, settings: Settings) -> Result<Vec<Diagnostic>, Error> {
     validate(snapshot)?;
     let signatures = signature_table(snapshot);
@@ -381,7 +463,10 @@ impl DiagnosticCache {
                     reused += 1;
                     for diag in &cached.relative {
                         let mut rebased = diag.clone();
-                        rebased.span_start = unit.span_start + diag.span_start;
+                        rebased.span = SourceSpan {
+                            start: unit.span.start + diag.span.start,
+                            end: unit.span.start + diag.span.end,
+                        };
                         out.push(rebased);
                     }
                 }
@@ -392,7 +477,10 @@ impl DiagnosticCache {
                         .iter()
                         .map(|diag| {
                             let mut rel = diag.clone();
-                            rel.span_start = diag.span_start - unit.span_start;
+                            rel.span = SourceSpan {
+                                start: diag.span.start - unit.span.start,
+                                end: diag.span.end - unit.span.start,
+                            };
                             rel
                         })
                         .collect();
@@ -438,4 +526,61 @@ impl DiagnosticCache {
         };
         Ok(out)
     }
+}
+
+fn value_kind(kind: ArgKind) -> ValueKind {
+    match kind {
+        ArgKind::Number => ValueKind::Number,
+        ArgKind::Text => ValueKind::Text,
+        ArgKind::Flag => ValueKind::YesNo,
+    }
+}
+
+/// Lower a toy snapshot into the real checker's in-memory program: each
+/// unit becomes a no-result task whose body evaluates its hand-listed
+/// calls with literal arguments of the stated kinds. Parameter names are
+/// synthesised (`arg0`, `arg1`, ...) because toy units do not name them.
+///
+/// This is an adapter over the toy model, not parsed source. Units carrying
+/// [`INVALID_MARKER`] are lowered like any other unit, because the real
+/// checker has no invalid-unit input; callers comparing against
+/// [`full_check`] should only do so for snapshots without the marker.
+#[must_use]
+pub fn checker_program(snapshot: &Snapshot) -> CheckerProgram {
+    let tasks = snapshot
+        .units
+        .iter()
+        .map(|unit| {
+            let parameters = unit
+                .params
+                .iter()
+                .enumerate()
+                .map(|(index, kind)| Parameter::new(format!("arg{index}"), value_kind(*kind)))
+                .collect();
+            let body = unit
+                .calls
+                .iter()
+                .map(|call| {
+                    Statement::Evaluate(Expression::call(
+                        call.target.clone(),
+                        call.arg_kinds
+                            .iter()
+                            .map(|kind| Argument::literal(value_kind(*kind)))
+                            .collect(),
+                    ))
+                })
+                .collect();
+            Task::without_result(unit.name.clone(), parameters, body)
+        })
+        .collect();
+    CheckerProgram::new(Vec::new(), tasks)
+}
+
+/// Run the real `vilok::checker::check` on the lowered snapshot, so tests
+/// can compare toy diagnostic codes against real checker diagnostics for
+/// the same units. Real diagnostics have no spans, so this validates codes
+/// and counts, never span rebasing.
+#[must_use]
+pub fn real_check(snapshot: &Snapshot) -> CheckReport {
+    vilok::checker::check(&checker_program(snapshot), CheckOptions::default())
 }
