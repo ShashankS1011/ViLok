@@ -5,8 +5,9 @@ mod diagnostic_cache_prototype;
 
 use diagnostic_cache_prototype::{
     ArgKind, Call, DiagnosticCache, Error, INVALID_MARKER, MAX_RETAINED_SNAPSHOTS, MAX_UNITS,
-    Settings, Snapshot, Unit, full_check,
+    Settings, Snapshot, SourceSpan, Unit, full_check, real_check,
 };
+use vilok::checker::DiagnosticCode;
 
 fn unit(name: &str, span_start: usize, body: &str, calls: Vec<Call>) -> Unit {
     Unit {
@@ -14,7 +15,11 @@ fn unit(name: &str, span_start: usize, body: &str, calls: Vec<Call>) -> Unit {
         params: vec![ArgKind::Number],
         body: body.to_string(),
         calls,
-        span_start,
+        // #274 SourceSpan: half-open UTF-8 byte range of the whole unit.
+        span: SourceSpan {
+            start: span_start,
+            end: span_start + 20,
+        },
     }
 }
 
@@ -54,7 +59,8 @@ fn insertion_and_deletion_reuse_unaffected_units() {
     let mut inserted = base(2);
     inserted.units.insert(0, unit("header", 0, "note", vec![]));
     for unit in inserted.units.iter_mut().skip(1) {
-        unit.span_start += 30;
+        unit.span.start += 30;
+        unit.span.end += 30;
     }
     assert_equivalent(&mut cache, &inserted);
     assert_eq!(cache.stats().reused_units, 3);
@@ -177,4 +183,102 @@ fn settings_change_clears_cache() {
         .unwrap()
     );
     assert!(incremental.iter().any(|d| d.code == "unused-task"));
+}
+
+/// Toy codes that have a real-checker equivalent, mapped to the real code.
+/// `invalid-edit`, `dependency-invalid`, and `unused-task` are toy-only
+/// and deliberately absent; see the module docs in the prototype.
+fn real_code(toy_code: &str) -> Option<DiagnosticCode> {
+    match toy_code {
+        "unknown-task" => Some(DiagnosticCode::UndefinedTask),
+        "arg-kind-mismatch" => Some(DiagnosticCode::ArgumentKind),
+        "duplicate-task" => Some(DiagnosticCode::DuplicateTask),
+        _ => None,
+    }
+}
+
+/// The toy full check and the real `vilok::checker::check` must agree on
+/// the diagnostics they share for the same snapshot. Only valid for
+/// snapshots without `INVALID_MARKER` and with default settings, because
+/// the real checker has no invalid-unit input and no unused-task warning.
+fn assert_matches_real_checker(snapshot: &Snapshot) {
+    let toy: Vec<DiagnosticCode> = full_check(snapshot, Settings::default())
+        .unwrap()
+        .iter()
+        .filter_map(|diag| real_code(diag.code))
+        .collect();
+    let real: Vec<DiagnosticCode> = real_check(snapshot)
+        .diagnostics
+        .iter()
+        .map(|diag| diag.code)
+        .collect();
+    assert_eq!(toy, real, "revision {}", snapshot.revision);
+}
+
+#[test]
+fn toy_diagnostics_match_real_checker() {
+    // Clean snapshot: both checkers report nothing.
+    assert_matches_real_checker(&base(1));
+    assert!(real_check(&base(1)).is_valid());
+
+    // Renamed task: caller now names a task that does not exist.
+    let mut renamed = base(2);
+    renamed.units[1].name = "welcome".to_string();
+    assert_matches_real_checker(&renamed);
+
+    // Changed argument kind: caller passes the wrong kind.
+    let mut changed = base(3);
+    changed.units[1].params = vec![ArgKind::Text];
+    assert_matches_real_checker(&changed);
+
+    // Duplicate task definition.
+    let mut duplicated = base(4);
+    duplicated
+        .units
+        .push(unit("greet", 120, "show again", vec![]));
+    assert_matches_real_checker(&duplicated);
+
+    // Insertion above every unit shifts spans but changes no diagnostics
+    // in either checker.
+    let mut inserted = base(5);
+    for unit in inserted.units.iter_mut() {
+        unit.span.start += 30;
+        unit.span.end += 30;
+    }
+    assert_matches_real_checker(&inserted);
+}
+
+#[test]
+fn reversed_span_is_rejected() {
+    let mut cache = DiagnosticCache::new(Settings::default());
+    let mut snapshot = base(1);
+    snapshot.units[0].span = SourceSpan { start: 10, end: 5 };
+    assert_eq!(cache.check(&snapshot), Err(Error::InvalidSpan));
+    assert_eq!(
+        full_check(&snapshot, Settings::default()),
+        Err(Error::InvalidSpan)
+    );
+}
+
+#[test]
+fn rebased_diagnostics_carry_shifted_source_span() {
+    let mut cache = DiagnosticCache::new(Settings::default());
+    let mut broken = base(1);
+    broken.units[1].name = "welcome".to_string();
+    let before = cache.check(&broken).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].span, SourceSpan { start: 0, end: 20 });
+
+    // Insert text above main without changing any unit content: the
+    // cached diagnostic is reused with its span rebased by the shift.
+    let mut shifted = broken.clone();
+    shifted.revision = 2;
+    for unit in shifted.units.iter_mut() {
+        unit.span.start += 30;
+        unit.span.end += 30;
+    }
+    let after = cache.check(&shifted).unwrap();
+    assert_eq!(cache.stats().reused_units, 3);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].span, SourceSpan { start: 30, end: 50 });
 }
